@@ -1,44 +1,241 @@
-- name: Find and extract project
+name: Kuaishou Android Full Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      # 1. 下载 GitHub 仓库源码
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. 自动查找源码；如果只有 ZIP，则自动解压
+      - name: Find or extract Android project
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          # 先搜索已经解压的项目
-          PROJECT_FILE=$(find . -name settings.gradle.kts \
-            -not -path './.git/*' -print -quit)
+          echo "开始查找 settings.gradle.kts..."
 
-          # 如果没有找到，尝试自动解压源码 ZIP
+          PROJECT_FILE=$(find . \
+            -type f \
+            -name settings.gradle.kts \
+            -not -path './.git/*' \
+            -not -path './_source/*' \
+            -print -quit)
+
           if [ -z "$PROJECT_FILE" ]; then
-            echo "没有找到项目，开始搜索源码 ZIP..."
+            echo "没有找到已解压源码，开始搜索 ZIP..."
 
             mkdir -p _source
-
             ZIP_FILE=""
-            for f in $(find . -maxdepth 3 -type f -name '*.zip'); do
-              if unzip -Z1 "$f" | grep -q 'settings.gradle.kts$'; then
-                ZIP_FILE="$f"
-                break
-              fi
-            done
+
+            # 优先查找修复版 ZIP
+            if [ -f "./KuaishouLiveRecorderApp_fixed_source.zip" ]; then
+              ZIP_FILE="./KuaishouLiveRecorderApp_fixed_source.zip"
+            else
+              while IFS= read -r -d '' f; do
+                if unzip -Z1 "$f" | grep -Eq '(^|/)settings.gradle.kts$'; then
+                  ZIP_FILE="$f"
+                  break
+                fi
+              done < <(
+                find . -type f -iname '*.zip' \
+                  -not -path './.git/*' \
+                  -not -path './_source/*' \
+                  -print0
+              )
+            fi
 
             if [ -z "$ZIP_FILE" ]; then
-              echo "错误：仓库中既没有项目源码，也没有包含 settings.gradle.kts 的 ZIP"
+              echo "错误：没有找到包含 settings.gradle.kts 的源码 ZIP"
+              echo "请把修复版 ZIP 上传到仓库。"
               exit 1
             fi
 
-            echo "找到源码压缩包：$ZIP_FILE"
+            echo "找到 ZIP：$ZIP_FILE"
+
+            if ! unzip -t "$ZIP_FILE"; then
+              echo "错误：ZIP 文件损坏"
+              exit 1
+            fi
+
             unzip -q "$ZIP_FILE" -d _source
 
-            PROJECT_FILE=$(find _source -name settings.gradle.kts \
+            PROJECT_FILE=$(find _source \
+              -type f \
+              -name settings.gradle.kts \
               -print -quit)
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "解压后仍然找不到 settings.gradle.kts"
+            echo "错误：解压后仍然找不到 settings.gradle.kts"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          echo "项目目录：$PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "成功找到项目：$PROJECT_DIR"
+          echo "项目文件检查："
+          ls -la "$PROJECT_DIR"
+
+          if [ ! -f "$PROJECT_DIR/build.gradle.kts" ]; then
+            echo "错误：缺少根目录 build.gradle.kts"
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "错误：缺少 app/build.gradle.kts"
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/scripts/build-ffmpeg-android-arm64.sh" ]; then
+            echo "错误：缺少 FFmpeg 构建脚本"
+            exit 1
+          fi
+
+          echo "源码检查通过"
+
+      # 3. 安装 JDK 17
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 4. 安装 Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      # 5. 安装 Android SDK、NDK 和构建工具
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+          echo "Android SDK 和 NDK 安装完成"
+
+      # 6. 安装 Linux 编译依赖
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            perl \
+            nasm \
+            yasm \
+            pkg-config \
+            curl \
+            unzip \
+            xz-utils \
+            file
+
+      # 7. 安装 Gradle 8.9
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # 8. 检查构建环境
+      - name: Check build environment
+        shell: bash
+        run: |
+          set -e
+
+          java -version
+          gradle --version
+          echo "Android SDK: $ANDROID_HOME"
+          echo "Android NDK: $ANDROID_NDK_HOME"
+
+          test -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+
+      # 9. 构建真正的 Android ARM64 FFmpeg
+      - name: Build FFmpeg ARM64
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x scripts/build-ffmpeg-android-arm64.sh
+
+          bash scripts/build-ffmpeg-android-arm64.sh
+
+          echo "检查 FFmpeg 文件..."
+
+          test -s app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+
+          file app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+
+          echo "FFmpeg ARM64 构建完成"
+
+      # 10. 编译 Android Debug APK
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gradle --no-daemon clean :app:assembleDebug
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "错误：APK 没有生成"
+            exit 1
+          fi
+
+          echo "APK 编译成功"
+          ls -lh "$APK"
+
+      # 11. 上传 APK
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KuaishouLiveRecorder-debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # 12. 上传 FFmpeg ARM64 文件
+      - name: Upload FFmpeg ARM64
+        uses: actions/upload-artifact@v4
+        with:
+          name: KuaishouLiveRecorder-FFmpeg-ARM64
+          path: ${{ env.PROJECT_DIR }}/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+          if-no-files-found: error
+          retention-days: 14
+
+      # 13. 输出构建结果
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          echo "=============================="
+          echo "快手直播录制器构建任务结束"
+          echo "=============================="
+          echo "项目目录：${PROJECT_DIR:-未找到}"
+          echo "运行状态：${{ job.status }}"
+          echo "=============================="
