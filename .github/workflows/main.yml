@@ -1,85 +1,44 @@
-name: Kuaishou Android Build
-
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-      - master
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Find project directory
+- name: Find and extract project
         shell: bash
         run: |
+          set -e
+
+          # 先搜索已经解压的项目
           PROJECT_FILE=$(find . -name settings.gradle.kts \
             -not -path './.git/*' -print -quit)
 
+          # 如果没有找到，尝试自动解压源码 ZIP
           if [ -z "$PROJECT_FILE" ]; then
-            echo "找不到 settings.gradle.kts"
+            echo "没有找到项目，开始搜索源码 ZIP..."
+
+            mkdir -p _source
+
+            ZIP_FILE=""
+            for f in $(find . -maxdepth 3 -type f -name '*.zip'); do
+              if unzip -Z1 "$f" | grep -q 'settings.gradle.kts$'; then
+                ZIP_FILE="$f"
+                break
+              fi
+            done
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "错误：仓库中既没有项目源码，也没有包含 settings.gradle.kts 的 ZIP"
+              exit 1
+            fi
+
+            echo "找到源码压缩包：$ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d _source
+
+            PROJECT_FILE=$(find _source -name settings.gradle.kts \
+              -print -quit)
+          fi
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "解压后仍然找不到 settings.gradle.kts"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "项目目录：$PROJECT_DIR"
 
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK and NDK
-        shell: bash
-        run: |
-          sdkmanager \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;27.2.12479018"
-
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Build ARM64 FFmpeg
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          chmod +x scripts/build-ffmpeg-android-arm64.sh
-          bash scripts/build-ffmpeg-android-arm64.sh
-
-      - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          gradle --no-daemon clean :app:assembleDebug
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: KuaishouLiveRecorder-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-      - name: Upload FFmpeg ARM64
-        uses: actions/upload-artifact@v4
-        with:
-          name: FFmpeg-ARM64
-          path: ${{ env.PROJECT_DIR }}/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
-          if-no-files-found: error
+          echo "成功找到项目：$PROJECT_DIR"
